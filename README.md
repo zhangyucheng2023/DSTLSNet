@@ -10,13 +10,10 @@ DSTLSNet/
 │   ├── __init__.py
 │   └── model_3d.py            # 全部模型组件 (17 个类)
 ├── data_processor.py           # 数据集加载、序列采样、DDP DistributedSampler
-├── trainer.py                  # 训练/验证循环、EMA、AMP、多损失函数
-├── train.py                    # 训练入口、DDP 初始化、超参数定义
-├── eval.py                     # 单序列推理评估
-├── eval_mechanism.py           # 注意力可视化与机制分析
-├── eval_noise.py               # 动态视频抗噪消融实验
+├── trainer.py                  # 训练/验证循环、EMA、AMP、多损失函数、DDP 基础设施
+├── train.py                    # 训练入口、超参数定义
+├── eval.py                     # 统一评估入口 (--mode standard|cross-domain|noise|interpret)
 ├── metrics.py                  # PSNR/SSIM/LPIPS/Edge_PSNR/ROI/ECE/Brier + 效率指标
-├── utils.py                    # DDP 初始化、设备管理、随机种子
 ├── requirements.txt
 └── LICENSE
 ```
@@ -139,10 +136,10 @@ DDP 训练时 EMA 使用扁平化 all-reduce 同步 (1 次 NCCL 调用)，LPIPS 
 ## 评估
 
 ```bash
-python eval.py                    # 标准评估 (PSNR/SSIM/LPIPS/Edge/ROI)
-python eval_noise.py              # 动态视频抗噪评估
-python eval_noise.py --full       # 完整消融对比
-python eval_mechanism.py          # 注意力可视化与机制分析
+python eval.py                                          # 标准评估 (PSNR/SSIM/LPIPS/Edge/ROI)
+python eval.py --mode cross-domain --image_size 448     # 跨域泛化 + ECE/Brier
+python eval.py --mode noise --full                      # 抗噪评估 + Tokenizer 消融
+python eval.py --mode interpret --submode all           # 注意力可视化与机制分析
 ```
 
 ### 评估指标
