@@ -740,11 +740,14 @@ def _ls_reg_loss(L, S):
         # Kalman 隐式 L: [B, T, C] 直接当作矩阵做 SVD
         L_mat = L
         B_l = L.shape[0]
-    # Schatten-0.5: Σ σ^0.5, 用 FP32 (BF16 svdvals 不支持)
+    # Schatten-0.5: mean(σ^0.5), 用 FP32 (BF16 svdvals 不支持)
     # clamp 防止 σ→0 时 σ^0.5 梯度爆炸 (0.5/√σ→∞)
+    # 用 mean 而非 sum/B: S_sval shape=[B,K], sum/B=K·mean(σ^0.5) 会随 K=min(T,feat)
+    # 线性增长, 导致 lowrank ≫ sparse (60x), 正则化主导训练. mean 与 sparse_loss
+    # 的 abs().mean() 保持一致归一化, 让 w_lowrank/w_sparse 权重可直接对比.
     try:
         S_sval = torch.linalg.svdvals(L_mat.float())
-        lowrank_loss = S_sval.clamp(min=1e-6).pow(0.5).sum() / B_l
+        lowrank_loss = S_sval.clamp(min=1e-6).pow(0.5).mean()
     except RuntimeError:
         # SVD 不收敛时退回 Frobenius (数值安全)
         lowrank_loss = L.float().pow(2).mean()
