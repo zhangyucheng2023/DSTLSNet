@@ -360,6 +360,8 @@ if __name__ == '__main__':
     parser.add_argument('--val_split_ratio', type=float, default=0.2, help='val split ratio when val_dir is empty')
     parser.add_argument('--train_split', type=str, default='', help='frame-level split file for train filtering')
     parser.add_argument('--val_split', type=str, default='', help='frame-level split file for val filtering')
+    parser.add_argument('--max_seqs', type=int, default=0,
+                        help='限制训练序列数量 (快速冒烟测试: --max_seqs 4 只用 4 个序列; 0=不限制)')
     parser.add_argument('--ratios', type=str, default='0.01,0.10,0.50',
                         help='CS sensing rates, comma-separated (default: 0.01,0.10,0.50 low/mid/high)')
     parser.add_argument('--resume', action='store_true', default=False,

@@ -268,6 +268,14 @@ def data_loader_3d(args, root='./',
             if len(val_seqs[k]) > max_frames:
                 val_seqs[k] = val_seqs[k][:max_frames]
 
+    # 限制序列数量 (快速调试/冒烟测试: --max_seqs N 只取前 N 个序列)
+    max_seqs = getattr(args, 'max_seqs', 0)
+    if max_seqs > 0:
+        train_keys = list(train_seqs.keys())[:max_seqs]
+        train_seqs = {k: train_seqs[k] for k in train_keys}
+        val_keys = list(val_seqs.keys())[:max(1, max_seqs // 5)]
+        val_seqs = {k: val_seqs[k] for k in val_keys}
+
     trn_dataset = SequenceVolumeDataset(train_seqs, num_frames=num_frames,
                                          transform=trn_transforms)
 

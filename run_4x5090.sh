@@ -9,6 +9,7 @@
 #   bash run_4x5090.sh --resume             # resume 0.01 from epoch 40, train 0.10/0.50 from scratch
 #   bash run_4x5090.sh --ratios 0.10,0.50   # only train missing ratios
 #   bash run_4x5090.sh --debug              # debug (disable EMA, fast smoke test)
+#   SMOKE=1 bash run_4x5090.sh              # ⚡ 快速冒烟测试 (4 序列×32帧≈28 volumes, ~1min/epoch)
 #   BATCH=10 bash run_4x5090.sh              # override batch_size if OOM (peak ~22GB)
 
 set -e
@@ -32,12 +33,26 @@ BATCH=${BATCH:-12}
 GRAD_ACCUM=${GRAD_ACCUM:-2}
 EFFECTIVE=$((BATCH * GRAD_ACCUM * 4))
 
-# 5090 supports bfloat16 (Blackwell, compute capability 12.0)
-# 3 key ratios: 0.01 (low), 0.10 (mid), 0.50 (high) — covers full CS range
+# ⚡ SMOKE 模式: 临时调试用, 用极小数据集快速跑通检查 bug
+# 正式训练: bash run_4x5090.sh (默认 SMOKE=0)
+# 快速测试: SMOKE=1 bash run_4x5090.sh
+SMOKE=${SMOKE:-0}
+if [ "${SMOKE}" = "1" ]; then
+    # 4 个序列 × 32 帧 = ~28 volumes, 每 epoch ~3 batch, ~1 分钟/epoch
+    SMOKE_ARGS="--max_seqs 4 --max_frames_per_seq 32 --epochs 3 --val_interval 1 --warm_epochs 1"
+    EPOCHS_DISPLAY="3 (smoke)"
+    echo "============================================================"
+    echo " ⚡ SMOKE 模式: 快速冒烟测试 (4 序列 × 32 帧 ≈ 28 volumes)"
+    echo " 正式训练: SMOKE=0 bash run_4x5090.sh"
+    echo "============================================================"
+else
+    SMOKE_ARGS="--epochs 150 --val_interval 5 --warm_epochs 5"
+    EPOCHS_DISPLAY="150"
+fi
 
 echo "============================================================"
 echo " LSDUNet: Training on 4×RTX 5090 32GB (DDP, Blackwell)"
-echo " Effective batch: ${BATCH}×${GRAD_ACCUM}×4 = ${EFFECTIVE} | 150 epochs | image=224 | dim=64 | iter=6"
+echo " Effective batch: ${BATCH}×${GRAD_ACCUM}×4 = ${EFFECTIVE} | ${EPOCHS_DISPLAY} epochs | image=224 | dim=64 | iter=6"
 echo " Ratios: 0.01, 0.10, 0.50 (low/mid/high)"
 echo " (OOM 时: BATCH=10 bash run_4x5090.sh)"
 echo "============================================================"
@@ -46,10 +61,8 @@ torchrun --nproc_per_node=4 --nnodes=1 --rdzv_backend=c10d \
     --rdzv_endpoint=localhost:29501 \
     train.py \
     --ratios 0.01,0.10,0.50 \
-    --epochs 150 \
     --batch_size ${BATCH} \
     --grad_accum ${GRAD_ACCUM} \
-    --warm_epochs 5 \
     --lr 2e-4 \
     --flr 1e-5 \
     --wd 0.05 \
@@ -58,12 +71,12 @@ torchrun --nproc_per_node=4 --nnodes=1 --rdzv_backend=c10d \
     --iter_num 6 \
     --num_frames 8 \
     --image-size 224 \
-    --val_interval 5 \
     --ls_rank 4 \
     --w_lowrank 0.01 \
     --w_sparse 0.01 \
     --w_ssim 0.1 \
     --ema_decay 0.999 \
+    ${SMOKE_ARGS} \
     "$@"
 
 echo "============================================================"
