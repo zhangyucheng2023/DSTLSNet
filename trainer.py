@@ -279,7 +279,7 @@ def ssim_loss(pred, target, window_size=11, C1=0.01**2, C2=0.03**2):
 def train_3d(train_loader, model, optimizer, device, grad_clip=1.0,
              grad_accum=1,
              ddp_model=None, ema=None,
-             w_edge=0.1, w_freq=0.01, w_ortho=0.01, w_nll=0.01, w_ssim=0.1,
+             w_edge=0.1, w_freq=0.01, w_ortho=0.01, w_nll=0.0, w_ssim=0.1,
              w_lowrank=0.01, w_sparse=0.01,
              epoch=0, warm_epochs=5):
     """Simplified trainer for LSDUNet-Lite.
@@ -291,7 +291,8 @@ def train_3d(train_loader, model, optimizer, device, grad_clip=1.0,
       w_edge: weight for Sobel edge loss
       w_freq: weight for DWT wavelet loss (replaces FFT)
       w_ortho: weight for sampling-matrix orthogonality loss
-      w_nll: weight for uncertainty NLL loss
+      w_nll: RESERVED (always 0 — NLL loss removed; see project_memory).
+             Kept in signature for backward-compat, has no effect on training.
       w_ssim: weight for differentiable SSIM loss
       w_lowrank: weight for L+S low-rank regularization
       w_sparse: weight for L+S sparsity regularization
@@ -327,7 +328,11 @@ def train_3d(train_loader, model, optimizer, device, grad_clip=1.0,
         ctx = autocast(device.type, dtype=amp_dtype) if amp_dtype else (
             autocast(device.type) if scaler else _null_ctx())
         with ctx:
-            outputs, uncertainty, ls_lowrank, ls_sparse = fwd_model(inputs, return_uncertainty=True, return_ls_loss=True)
+            # NOTE: return_uncertainty=False during training — NLL loss removed
+            # (Gaussian NLL 0.5*(log σ² + (x-μ)²/σ²) diverges to -∞ when σ²→0,
+            #  driving total loss negative and crashing PSNR, see project_memory).
+            # UncertaintyHead kept in model for inference-time ECE/Brier only.
+            outputs, ls_lowrank, ls_sparse = fwd_model(inputs, return_ls_loss=True)
 
             # Reconstruction loss (MSE)
             loss_rec = F.mse_loss(outputs, target)
@@ -353,12 +358,6 @@ def train_3d(train_loader, model, optimizer, device, grad_clip=1.0,
             # SSIM loss (differentiable structural similarity)
             loss_ssim = ssim_loss(pred_2d, tgt_2d)
 
-            # Uncertainty-weighted NLL loss: 0.5 * (log(σ²) + (x-μ)²/σ²)
-            # Small weight to avoid destabilizing training
-            var = uncertainty.float()  # [B, T, 1, H, W]
-            sq_err = (outputs.float() - target.float()).pow(2).mean(dim=2, keepdim=True)  # [B, T, 1, H, W]
-            loss_nll = 0.5 * (torch.log(var) + sq_err / var).mean()
-
             # Total loss (parameterized weights for grid-search)
             # 辅助损失 warmup: warmup 阶段线性增长, 避免训练初期不稳定
             aux_scale = min(1.0, float(epoch + 1) / max(warm_epochs, 1))
@@ -366,7 +365,7 @@ def train_3d(train_loader, model, optimizer, device, grad_clip=1.0,
             ortho_model = model.module if hasattr(model, 'module') else model
             loss = loss_rec  # 主损失不受 warmup 影响
             loss = loss + aux_scale * (w_edge * loss_edge + w_freq * loss_freq
-                                       + w_ssim * loss_ssim + w_nll * loss_nll)
+                                       + w_ssim * loss_ssim)
             loss = loss + aux_scale * w_ortho * ortho_model.adaptive_s.ortho_loss()
 
             # L+S 低秩稀疏正则化损失 (Schatten-0.5 范数 + L1)

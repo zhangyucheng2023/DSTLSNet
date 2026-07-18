@@ -373,7 +373,9 @@ if __name__ == '__main__':
     parser.add_argument('--w_freq', type=float, default=0.01, help='weight for DWT wavelet loss')
     parser.add_argument('--w_ssim', type=float, default=0.1, help='weight for differentiable SSIM loss')
     parser.add_argument('--w_ortho', type=float, default=0.01, help='weight for sampling-matrix orthogonality loss')
-    parser.add_argument('--w_nll', type=float, default=0.01, help='weight for uncertainty NLL loss')
+    parser.add_argument('--w_nll', type=float, default=0.0,
+                        help='RESERVED: NLL loss removed (diverges to -inf when σ²→0). '
+                             'Kept for backward-compat, has no effect on training.')
     parser.add_argument('--w_lowrank', type=float, default=0.01, help='weight for L+S low-rank regularization')
     parser.add_argument('--w_sparse', type=float, default=0.01, help='weight for L+S sparsity regularization')
     parser.add_argument('--ls_rank', type=int, default=4, help='rank for L+S decomposition bottleneck')
