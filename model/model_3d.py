@@ -598,11 +598,7 @@ class TactileHistoryCompressor(nn.Module):
 
         self.proj = nn.Conv3d(dim, dim, 1)
 
-        # 隐式 L+S 缓存: L_kalman=平滑状态(低秩), S_kalman=innovation(稀疏)
-        self.last_L_kalman = None
-        self.last_S_kalman = None
-
-    def forward(self, x, return_attn=False):
+    def forward(self, x, return_attn=False, compute_reg=False):
         B, C, T, H, W = x.shape
         x_norm = self.norm(x)
 
@@ -628,12 +624,8 @@ class TactileHistoryCompressor(nn.Module):
         # 隐式 L+S 分离 (Kalman 物理意义):
         #   L_kalman = compressed (平滑状态 → 低秩, 对应稳定接触背景)
         #   S_kalman = observed - predicted (innovation → 稀疏, 对应突变的滑动/碰撞)
-        if self.training:
-            # detach: 避免 L/S 缓存持有 forward 计算图引用导致 gradient
-            # checkpointing 失效 (会保留所有中间激活). L+S 正则化只作为
-            # 监控信号 (w_lowrank/w_sparse=0.01 辅助正则), 不参与反传.
-            self.last_L_kalman = compressed.detach()  # [B, T, C]
-            self.last_S_kalman = (observed - predicted).detach()  # [B, T, C]
+        # L/S 为局部变量: compute_reg=True 时计算 Schatten-p 正则化损失并返回标量,
+        # 由 gradient checkpointing 正常管理 (不缓存到 self, 避免 detach/不 detach 两难).
 
         # Adaptive query weighting (per-sample, input-dependent)
         q_weights = self.query_gate(x_norm)  # [B, num_queries]
@@ -654,6 +646,14 @@ class TactileHistoryCompressor(nn.Module):
         out = out.view(B, C, 1, 1, 1).expand(-1, -1, T, H, W)
         out = self.proj(out)
 
+        if compute_reg:
+            # Kalman L/S: 局部变量, checkpoint 内部计算损失后释放
+            L_kalman = compressed  # [B, T, C]
+            S_kalman = observed - predicted  # [B, T, C]
+            lowrank_loss, sparse_loss = _ls_reg_loss(L_kalman, S_kalman)
+            if return_attn:
+                return out, attn, lowrank_loss, sparse_loss
+            return out, lowrank_loss, sparse_loss
         if return_attn:
             return out, attn
         return out
@@ -714,6 +714,45 @@ class AdaptiveFeatCS(nn.Module):
 # 5.5 LSDecomposition (L+S 低秩稀疏分解, 轻量化)
 # ═══════════════════════════════════════════════════════════════════
 
+def _ls_reg_loss(L, S):
+    """计算 L+S 正则化损失 (Schatten-0.5 低秩 + L1 稀疏).
+
+    在模块内部调用, L/S 为局部变量 (不缓存到 self), 由 gradient checkpointing
+    正常管理生命周期 — forward 后释放, backward 时 checkpoint 重算.
+    返回标量损失, 其 grad_fn 通过 checkpoint 正向反向传播.
+
+    关键: 不能用副作用缓存 (self.last_L = L) — 不 detach 会强制 checkpoint
+    保留所有中间激活 (相当于禁用 checkpoint), detach 又会断开梯度.
+    本函数在 checkpoint 内部计算损失, 只返回标量, 完美兼容 checkpoint.
+
+    Args:
+        L: 低秩分量. 5D [B,C,T,H,W] (LSDecomposition) 或 3D [B,T,C] (Kalman)
+        S: 稀疏分量. 同 L 的形状.
+    Returns:
+        (lowrank_loss, sparse_loss): 两个标量 (已分别除以 batch)
+    """
+    if L.dim() == 5:
+        B_l, _, T_l, _, _ = L.shape
+        # 池化 [B,C,T,H,W] → [B,C,T,4,4] → [B,T,C*16] (减少 760x 内存)
+        L_pool = F.adaptive_avg_pool3d(L, (T_l, 4, 4))
+        L_mat = L_pool.reshape(B_l, T_l, -1)
+    else:
+        # Kalman 隐式 L: [B, T, C] 直接当作矩阵做 SVD
+        L_mat = L
+        B_l = L.shape[0]
+    # Schatten-0.5: Σ σ^0.5, 用 FP32 (BF16 svdvals 不支持)
+    # clamp 防止 σ→0 时 σ^0.5 梯度爆炸 (0.5/√σ→∞)
+    try:
+        S_sval = torch.linalg.svdvals(L_mat.float())
+        lowrank_loss = S_sval.clamp(min=1e-6).pow(0.5).sum() / B_l
+    except RuntimeError:
+        # SVD 不收敛时退回 Frobenius (数值安全)
+        lowrank_loss = L.float().pow(2).mean()
+    # L1 稀疏: abs().mean() 对任意维度都成立
+    sparse_loss = S.float().abs().mean()
+    return lowrank_loss, sparse_loss
+
+
 class LSDecomposition(nn.Module):
     """时空分离 L+S 低秩稀疏分解 (轻量化, 可微).
 
@@ -725,7 +764,9 @@ class LSDecomposition(nn.Module):
     用瓶颈结构替代 SVD, 避免 O(n^2) 计算和显存爆炸.
     通道相关阈值: 每通道独立 τ, 适应不同特征通道的稀疏度.
 
-    训练时缓存 last_L/last_S 供 Schatten-p 正则化损失使用.
+    正则化损失 (Schatten-0.5 低秩 + L1 稀疏) 在 forward 内部计算并返回标量,
+    L/S 作为局部变量由 gradient checkpointing 正常管理 — 不缓存到 self,
+    避免 detach 断梯度 / 不 detach 破坏 checkpoint 的两难.
     """
     def __init__(self, dim, rank=4, T=8):
         super().__init__()
@@ -738,12 +779,15 @@ class LSDecomposition(nn.Module):
         self.s_up = nn.Conv3d(rank, dim, kernel_size=1)
         # 通道相关稀疏阈值 (每通道独立, 适应不同特征稀疏度)
         self.tau = nn.Parameter(torch.ones(dim, 1, 1, 1) * 0.01)
-        # 缓存 L/S 供正则化损失使用 (训练时填充)
-        self.last_L = None
-        self.last_S = None
 
-    def forward(self, x):
-        """x: [B, C, T, H, W] → [B, C, T, H, W] (L+S 重建)"""
+    def forward(self, x, compute_reg=False):
+        """x: [B, C, T, H, W] → [B, C, T, H, W] (L+S 重建).
+
+        Args:
+            compute_reg: 若 True, 同时返回 (lowrank_loss, sparse_loss) 标量.
+                损失在 checkpoint 内部计算, L/S 局部变量会被 checkpoint 正常
+                释放/重算 — 既可微又不破坏 checkpoint.
+        """
         # 时序低秩 L_t: T → rank → T (帧间相关性)
         # x: [B, C, T, H, W] → [B, C, H, W, T] → Linear(T) → back
         x_t = x.permute(0, 1, 3, 4, 2)  # [B, C, H, W, T]
@@ -756,15 +800,13 @@ class LSDecomposition(nn.Module):
         # 稀疏残差 S: 通道相关软阈值
         S = x - L
         S = torch.sign(S) * torch.clamp(torch.abs(S) - self.tau, min=0)
-        # 缓存 L/S 供 Schatten-p 正则化损失使用
-        if self.training:
-            # 关键优化: 池化后缓存, 避免保留完整 5D 特征图 (~412MB/张).
-            # 完整 [B,C,T,H,W] 池化到 [B,C,T,4,4] 后做 svdvals, 结果完全等价
-            # (trainer.py 后续也是这样池化的). 缓存体积减少 760x (~540KB).
-            T_l = L.shape[2]
-            self.last_L = F.adaptive_avg_pool3d(L.detach(), (T_l, 4, 4))
-            self.last_S = F.adaptive_avg_pool3d(S.detach(), (S.shape[2], 4, 4))
-        return L + S
+        x_out = L + S
+        if compute_reg:
+            # L/S 为局部变量: checkpoint forward 后释放, backward 时重算.
+            # 标量损失返回, 其 grad_fn 通过 checkpoint 正常反传.
+            lowrank_loss, sparse_loss = _ls_reg_loss(L, S)
+            return x_out, lowrank_loss, sparse_loss
+        return x_out
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -828,13 +870,15 @@ class CSGradientStep(nn.Module):
         self.denoise_scale = nn.Parameter(torch.ones(1) * 0.1)
         self.refine_scale = nn.Parameter(torch.ones(1) * 0.1)
 
-    def forward(self, x, y_feat, x_prev=None):
+    def forward(self, x, y_feat, x_prev=None, compute_reg=False):
         """Per-iteration CS gradient step.
 
         Args:
             x: [B, dim, T, H_feat, W_feat] feature map
             y_feat: [B, 1, T, 7, 7] feature-level CS measurement
             x_prev: previous iteration's feature map
+            compute_reg: 若 True, 同时返回 (lowrank_loss, sparse_loss) —
+                L+S 正则化在 ls_decomp 内部计算 (兼容 gradient checkpointing).
         """
         B, dim, T, H_feat, W_feat = x.shape
 
@@ -862,8 +906,13 @@ class CSGradientStep(nn.Module):
             x = x_new
 
         # --- Step 1.5: L+S 低秩稀疏分解 (近端算子) ---
-        # L (低秩): 静态接触结构, S (稀疏): 动态变形
-        x = self.ls_decomp(x)
+        # L (低秩): 静态接触结构, S (稀疏): 动态变形.
+        # compute_reg=True 时, ls_decomp 内部计算 Schatten-p 正则化损失 (标量),
+        # L/S 作为局部变量由 checkpoint 正常管理 — 既可微又不破坏 checkpoint.
+        if compute_reg:
+            x, ls_lowrank, ls_sparse = self.ls_decomp(x, compute_reg=True)
+        else:
+            x = self.ls_decomp(x)
 
         # --- Step 2: Causal temporal conv denoising (残差缩放) ---
         x_norm = self.denoise_norm(x)
@@ -872,6 +921,8 @@ class CSGradientStep(nn.Module):
         # --- Step 3: Residual refinement (残差缩放) ---
         x = x + self.refine_scale * self.refine(x)
 
+        if compute_reg:
+            return x, ls_lowrank, ls_sparse
         return x
 
 
@@ -892,23 +943,33 @@ class DSTLayer(nn.Module):
         self.w_history = nn.Parameter(1e-5 * torch.ones(1, dim, 1, 1, 1))
         self.w_ffn = nn.Parameter(1e-5 * torch.ones(1, dim, 1, 1, 1))
 
-    def forward(self, x, return_mechanism=False):
+    def forward(self, x, return_mechanism=False, compute_reg=False):
         t_out = self.dst_time(x)
         x = self.w_time * t_out + x
         mech = {}
+        ls_lowrank = ls_sparse = None
         if return_mechanism:
             s_out, s_attn = self.dst_space(x, return_attn=True)
             x = self.w_space * s_out + x
-            h_out, h_attn = self.history(x, return_attn=True)
+            if compute_reg:
+                h_out, h_attn, ls_lowrank, ls_sparse = self.history(x, return_attn=True, compute_reg=True)
+            else:
+                h_out, h_attn = self.history(x, return_attn=True)
             x = self.w_history * h_out + x
             mech['space_attn'] = s_attn
             mech['history_attn'] = h_attn
         else:
             x = self.w_space * self.dst_space(x) + x
-            x = self.w_history * self.history(x) + x
+            if compute_reg:
+                h_out, ls_lowrank, ls_sparse = self.history(x, compute_reg=True)
+            else:
+                h_out = self.history(x)
+            x = self.w_history * h_out + x
         x = self.w_ffn * self.ffn(x) + x
         if return_mechanism:
-            return x, mech
+            return x, mech, ls_lowrank, ls_sparse
+        if compute_reg:
+            return x, ls_lowrank, ls_sparse
         return x
 
 
@@ -988,38 +1049,40 @@ class LSDUNet(nn.Module):
             for _ in range(self.iter_num)
         ])
 
-    def get_ls_regularization(self):
-        """返回所有迭代的 L/S 张量列表, 供正则化损失使用.
+    def _iter_forward(self, i, x, y_feat, x_prev, return_mechanism=False, compute_reg=False):
+        """单次 deep unfolding 迭代.
 
-        双重 L+S 来源:
-          ① 显式 LSDecomposition (时空分离 + Schatten-p)
-          ② 隐式 CausalLatentFilter (Kalman 平滑状态=L, innovation=S)
+        compute_reg=True 时, gdb/dst 内部计算 L+S 正则化损失 (Schatten-0.5 低秩
+        + L1 稀疏) 并返回标量. 关键: 损失在 checkpoint 内部计算, L/S 为局部变量,
+        由 checkpoint 正常管理 (forward 后释放, backward 时重算) — 既可微又
+        不破坏 gradient checkpointing (副作用缓存方案的两难: detach 断梯度 /
+        不 detach 强制保留所有中间激活 ≈ 禁用 checkpoint).
+
+        返回值签名 (4-tuple, 未使用的项为 None):
+            (x_out, mech_or_None, lowrank_or_None, sparse_or_None)
+        始终返回 4 值, 方便 forward 循环统一解包 + 兼容 checkpoint.
         """
-        Ls, Ss = [], []
-        base = self.module if hasattr(self, 'module') else self
-        # ① 显式 L+S: LSDecomposition
-        for gdb in base.gdb:
-            ls = gdb.ls_decomp
-            if ls.last_L is not None:
-                Ls.append(ls.last_L)
-                Ss.append(ls.last_S)
-        # ② 隐式 L+S: Kalman 滤波 (L=平滑状态, S=innovation)
-        for dst in base.dst:
-            thc = dst.history
-            if thc.last_L_kalman is not None:
-                Ls.append(thc.last_L_kalman)
-                Ss.append(thc.last_S_kalman)
-        return Ls, Ss
+        mech = None
+        lowrank = None
+        sparse = None
+        if compute_reg:
+            x_out, lr1, sp1 = self.gdb[i](x, y_feat, x_prev, compute_reg=True)
+            if return_mechanism:
+                x_out, mech, lr2, sp2 = self.dst[i](x_out, return_mechanism=True, compute_reg=True)
+            else:
+                x_out, lr2, sp2 = self.dst[i](x_out, compute_reg=True)
+            # 合并本轮两个 L+S 源 (显式 LSDecomposition + 隐式 Kalman) 的损失
+            lowrank = (lr1 + lr2) * 0.5
+            sparse = (sp1 + sp2) * 0.5
+        else:
+            x_out = self.gdb[i](x, y_feat, x_prev)
+            if return_mechanism:
+                x_out, mech = self.dst[i](x_out, return_mechanism=True)
+            else:
+                x_out = self.dst[i](x_out)
+        return x_out, mech, lowrank, sparse
 
-    def _iter_forward(self, i, x, y_feat, x_prev, return_mechanism=False):
-        x_out = self.gdb[i](x, y_feat, x_prev)
-        if return_mechanism:
-            x_out, mech = self.dst[i](x_out, return_mechanism=True)
-            return x_out, mech
-        x_out = self.dst[i](x_out)
-        return x_out
-
-    def forward(self, x, return_intermediates=False, return_mechanism=False, return_uncertainty=False):
+    def forward(self, x, return_intermediates=False, return_mechanism=False, return_uncertainty=False, return_ls_loss=False):
         B, T, C, H, W = x.shape
         x_flat = x.view(B * T * C, 1, H, W)
 
@@ -1045,6 +1108,9 @@ class LSDUNet(nn.Module):
 
         intermediates = []
         mech_data = {} if return_mechanism else None
+        # L+S 正则化损失累加器 (标量, 来自 checkpoint 内部计算, 可正常反传)
+        total_lowrank = torch.zeros((), device=x.device, dtype=x.dtype)
+        total_sparse = torch.zeros((), device=x.device, dtype=x.dtype)
 
         x_prev = None
         # Gradient checkpointing: forward 不存中间激活, backward 时重算.
@@ -1054,20 +1120,24 @@ class LSDUNet(nn.Module):
         use_ckpt = (self.training and getattr(self, '_use_ckpt', False)
                     and any(p.requires_grad for p in self.parameters()))
         for i in range(self.iter_num):
+            # _iter_forward 始终返回 4-tuple (x_out, mech_or_None, lowrank_or_None, sparse_or_None).
+            # compute_reg=return_ls_loss: 仅在需要正则化损失时计算 (省 SVD 开销).
+            # return_mechanism: 控制 mech 是否填充 (eval 可视化路径用).
             if use_ckpt:
-                if return_mechanism:
-                    x_new, mech = _ckpt(self._iter_forward, i, x, y_feat, x_prev, True, use_reentrant=False)
-                    mech_data[f'iter_{i}'] = {k: v.detach() if torch.is_tensor(v) else v
-                                              for k, v in mech.items()}
-                else:
-                    x_new = _ckpt(self._iter_forward, i, x, y_feat, x_prev, False, use_reentrant=False)
+                x_new, mech, lr, sp = _ckpt(self._iter_forward, i, x, y_feat, x_prev,
+                                            return_mechanism, return_ls_loss,
+                                            use_reentrant=False)
             else:
-                if return_mechanism:
-                    x_new, mech = self._iter_forward(i, x, y_feat, x_prev, True)
-                    mech_data[f'iter_{i}'] = {k: v.detach() if torch.is_tensor(v) else v
-                                              for k, v in mech.items()}
-                else:
-                    x_new = self._iter_forward(i, x, y_feat, x_prev, False)
+                x_new, mech, lr, sp = self._iter_forward(i, x, y_feat, x_prev,
+                                                         return_mechanism, return_ls_loss)
+            # mech 仅在 return_mechanism=True 时非 None (dict of detached tensors)
+            if mech is not None:
+                mech_data[f'iter_{i}'] = {k: v.detach() if torch.is_tensor(v) else v
+                                          for k, v in mech.items()}
+            # lr/sp 仅在 return_ls_loss=True 时非 None (标量, grad_fn 通过 checkpoint 反传)
+            if lr is not None:
+                total_lowrank = total_lowrank + lr
+                total_sparse = total_sparse + sp
             x_prev = x
             x = x_new
 
@@ -1091,6 +1161,12 @@ class LSDUNet(nn.Module):
         x_mean = F.interpolate(x_mean, size=(T, H, W), mode='trilinear', align_corners=False)
         x_mean = x_mean.permute(0, 2, 1, 3, 4)
 
+        # L+S 正则化损失: 除以迭代数取平均 (与旧 trainer.py 的 /len(Ls) 等价,
+        # 因为 len(Ls) = 2 * iter_num, 每轮 _iter_forward 已对两个源取 0.5 平均)
+        if return_ls_loss:
+            total_lowrank = total_lowrank / self.iter_num
+            total_sparse = total_sparse / self.iter_num
+
         if return_mechanism:
             result = {'basis_weights': basis_weights.detach().cpu(), 'iter_data': mech_data}
             if return_intermediates:
@@ -1098,9 +1174,18 @@ class LSDUNet(nn.Module):
                 result['intermediates'] = [t.detach() for t in intermediates]
             if return_uncertainty:
                 result['uncertainty'] = uncertainty
+            if return_ls_loss:
+                # 标量损失 (可反传), L/S 已在 checkpoint 内部释放
+                result['ls_lowrank'] = total_lowrank
+                result['ls_sparse'] = total_sparse
             return x_mean, result
+        # return_uncertainty + return_ls_loss: trainer.py 路径 (4-tuple)
+        if return_uncertainty and return_ls_loss:
+            return x_mean, uncertainty, total_lowrank, total_sparse
         if return_uncertainty:
             return x_mean, uncertainty
+        if return_ls_loss:
+            return x_mean, total_lowrank, total_sparse
         if return_intermediates:
             return x_mean, intermediates
         return x_mean
