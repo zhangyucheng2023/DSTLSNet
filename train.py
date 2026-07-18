@@ -2,12 +2,13 @@ import os
 import warnings
 import csv
 
+import torch
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.tensorboard import SummaryWriter
 from torch.nn.parallel import DistributedDataParallel as DDP
 import torch.distributed as dist
 
-from utils import *
+from trainer import setup_seed, ddp_setup, init_device, is_main_process
 
 setup_seed(3407)
 # TF32: faster matmul on Blackwell/Ampere GPUs with negligible precision loss
